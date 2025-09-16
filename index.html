@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>Pinch-move 3D ball (MediaPipe + Three.js)</title>
+  <title>Pinch-move 3D ball (MediaPipe + Three.js) - Calibrated</title>
   <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"/>
   <style>
     html,body{height:100%;margin:0;overflow:hidden;background:#000}
@@ -12,21 +12,55 @@
       width: 100%; height: 100%;
       object-fit: cover;
       z-index: 0;
-      transform: scaleX(-1); /* flip for natural mirror if you want; remove if not */
+      transform: scaleX(-1); /* keep mirror view for user */
     }
     #three-canvas {
       position: absolute;
       top: 0; left: 0;
       width: 100%; height: 100%;
       z-index: 1;
-      pointer-events: none; /* let gestures still reach the page if needed */
+      pointer-events: none;
     }
-    #debug { position: absolute; bottom: 10px; left: 10px; color: white; font: 12px monospace; z-index:2; }
+    #debug { position: absolute; bottom: 10px; left: 10px; color: white; font: 12px monospace; z-index:2; background: rgba(0,0,0,0.4); padding:6px; border-radius:6px; }
+    /* hint */
+    #hint {
+      position: absolute;
+      top: 12px; left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0,0,0,0.6);
+      color: #fff;
+      font: 14px sans-serif;
+      padding: 8px 12px;
+      border-radius: 8px;
+      z-index: 3;
+      text-align: center;
+      line-height: 1.2;
+    }
+    /* calibrate button */
+    #calibrate {
+      position: absolute;
+      bottom: 20px; left: 50%;
+      transform: translateX(-50%);
+      padding: 10px 18px;
+      font-size: 14px;
+      border: none;
+      border-radius: 6px;
+      background: #00ffcc;
+      color: #000;
+      z-index: 3;
+      cursor: pointer;
+      font-weight: 600;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.4);
+    }
+    #calibrate:active { transform: translateX(-50%) translateY(1px); }
   </style>
 </head>
 <body>
   <video id="video" playsinline></video>
   <div id="three-canvas"></div>
+
+  <div id="hint">Hold phone steady · Frame your hand · Pinch to grab the ball</div>
+  <button id="calibrate">Recenter Ball (calibrate)</button>
   <div id="debug"></div>
 
   <!-- MediaPipe libs -->
@@ -37,18 +71,19 @@
   <script src="https://cdn.jsdelivr.net/npm/three@0.153.0/build/three.min.js"></script>
 
   <script>
-  // ---------- Config ----------
+  // ---------- Config (adjustable) ----------
   const VIDEO_W = 640, VIDEO_H = 480;
   const PINCH_ENTER = 0.045; // normalized
   const PINCH_EXIT  = 0.065;
-  const BASE_DISTANCE = 0.6; // meters (approx) - tune per device
+  let BASE_DISTANCE = 0.6; // meters (approx) - will be recalibratable
   const DEPTH_SCALE = 1.2;   // how strongly z affects distance - tune per device
-  const SMOOTH = 0.18;       // lerp factor (0..1)
+  let SMOOTH = 0.6;         // lerp factor (0..1) — increased for swifter follow
 
   // ---------- Elements ----------
   const video = document.getElementById('video');
   const container = document.getElementById('three-canvas');
   const debug = document.getElementById('debug');
+  const calibrateBtn = document.getElementById('calibrate');
 
   // ---------- Three.js setup ----------
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -56,7 +91,7 @@
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 20); // aspect set after video ready
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 20);
   camera.position.set(0, 0, 0.6);
 
   // lighting
@@ -68,7 +103,7 @@
   // sphere (ball)
   const sphereMat = new THREE.MeshStandardMaterial({ color: 0x00ffcc, metalness: 0.2, roughness: 0.4 });
   const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.06, 32, 16), sphereMat);
-  sphere.position.set(0, 0, -BASE_DISTANCE); // initial
+  sphere.position.set(0, 0, -BASE_DISTANCE);
   scene.add(sphere);
 
   // small reticle for pinch point (optional)
@@ -81,6 +116,7 @@
   const targetPos = new THREE.Vector3();
   let grabbed = false;
   let grabOffset = new THREE.Vector3();
+  let lastIndexLandmark = null; // for calibration
 
   // ---------- Resize utility ----------
   function resizeToVideo() {
@@ -91,7 +127,6 @@
     renderer.setSize(cssW, cssH);
     camera.aspect = cssW / cssH;
     camera.updateProjectionMatrix();
-    // video element styled with object-fit:cover so it's full-screen; we use camera matching screen aspect.
   }
   window.addEventListener('resize', resizeToVideo);
 
@@ -119,15 +154,11 @@
 
   // ---------- Main logic: convert landmarks to 3D and move sphere ----------
   function onHandsResults(results) {
-    // ensure renderer/camera match video size on first frames
     if (!video.videoWidth) return;
     if (renderer.domElement.width === 0) resizeToVideo();
 
     if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
-      // no hand - optionally slowly release
-      if (grabbed) { /* keep until release */ }
       debug.textContent = 'no hand';
-      // still render a frame
       reticle.visible = false;
       return;
     }
@@ -136,44 +167,55 @@
     const index = lm[8];
     const thumb = lm[4];
 
+    // store for calibration
+    lastIndexLandmark = index;
+
     // pinch detection (normalized coordinates)
     const dx = index.x - thumb.x;
     const dy = index.y - thumb.y;
     const pinchDist = Math.hypot(dx, dy);
+
+    // log z values for tuning (console + on-screen)
+    const iz = (index.z || 0);
+    const tz = (thumb.z || 0);
+    console.log('index.z:', iz.toFixed(4), 'thumb.z:', tz.toFixed(4));
+    debug.textContent = `pinch:${pinchDist.toFixed(3)} grabbed:${grabbed}  index.z:${iz.toFixed(3)} thumb.z:${tz.toFixed(3)}`;
 
     // hysteresis
     if (!grabbed && pinchDist < PINCH_ENTER) {
       grabbed = true;
       // compute current 3D position of pinch point and offset from sphere
       const pinchWorld = screenToWorld(index, index.z);
-      grabOffset.copy(sphere.position).sub(pinchWorld);
+      // reduce offset so the sphere sits closer to the finger (finger appears closer to red pointer)
+      grabOffset.copy(sphere.position).sub(pinchWorld).multiplyScalar(0.35);
     } else if (grabbed && pinchDist > PINCH_EXIT) {
       grabbed = false;
     }
 
-    // compute world position of index tip
-    const pinchWorldNow = screenToWorld(index, index.z);
+    // compute world position of index tip (reticle)
+    // use a moderated z influence so the reticle is tuned toward the finger visually
+    const pinchWorldNow = screenToWorld(index, index.z * 0.6);
     reticle.visible = true;
     reticle.position.copy(pinchWorldNow);
 
     if (grabbed) {
-      // sphere should follow pinch point + offset
+      // sphere should follow pinch point + small offset
       targetPos.copy(pinchWorldNow).add(grabOffset);
     } else {
-      // when not grabbed, sphere could float or just stay
-      // keep last targetPos (no change)
+      // when not grabbed, do nothing (keep last target)
+      // (targetPos remains what it was)
     }
 
-    // smooth
+    // smooth (swifter because higher SMOOTH)
     sphere.position.lerp(targetPos, SMOOTH);
-
-    debug.textContent = `pinch:${pinchDist.toFixed(3)} grabbed:${grabbed}`;
   }
 
   // Convert MediaPipe normalized (x,y) + relative z to a world position by raycasting from camera
   function screenToWorld(landmark, zVal) {
-    // landmark.x,y are 0..1 left->right/top->bottom. Three.js NDC: x [-1..1], y [-1..1] up positive
-    const xNDC = (landmark.x * 2.0) - 1.0;
+    // MediaPipe gives x:0..1 left->right, y:0..1 top->bottom
+    // video is mirrored via CSS scaleX(-1). To make ball follow the mirrored image on-screen,
+    // flip x mapping so NDC corresponds to the mirrored video.
+    const xNDC = ((1.0 - landmark.x) * 2.0) - 1.0; // flip horizontally for mirror view
     const yNDC = -((landmark.y * 2.0) - 1.0);
     ndc.set(xNDC, yNDC);
     raycaster.setFromCamera(ndc, camera);
@@ -192,6 +234,23 @@
     renderer.render(scene, camera);
     requestAnimationFrame(animate);
   }
+
+  // ---------- Calibration ----------
+  calibrateBtn.addEventListener('click', () => {
+    // If we have a last index landmark, use it to set a comfortable base distance
+    if (!lastIndexLandmark) {
+      console.log('No hand detected to calibrate to.');
+      return;
+    }
+    const pinchWorld = screenToWorld(lastIndexLandmark, lastIndexLandmark.z || 0);
+    // compute ray-origin distance used previously; set BASE_DISTANCE so future mappings align
+    const newBase = camera.position.distanceTo(pinchWorld);
+    BASE_DISTANCE = newBase;
+    // reposition sphere to that pinch point (so recentered)
+    targetPos.copy(pinchWorld);
+    sphere.position.copy(targetPos);
+    console.log('Calibrated BASE_DISTANCE:', BASE_DISTANCE.toFixed(3));
+  });
 
   // ---------- Start ----------
   async function start() {
